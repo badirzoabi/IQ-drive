@@ -5,6 +5,8 @@ A private, shared drive of chip / HW / SW interview questions.
 - **Add** a question: text, optional drawings (built-in drawing pad) or images (upload or paste a screenshot), role checkboxes, and the companies where the question was asked.
 - **Browse** by scrolling through the feed. **Search** text and **filter** by role and company. Within one group a question matches any selected tag; across groups it must match both (e.g. *DV* **and** *Nvidia*). There's also an *Unanswered only* filter.
 - **Solutions**: each question can have several solutions, each with text and drawings. They stay hidden until someone clicks *Show solutions*, so people can try the question first.
+- **Difficulty** 1–5 on each question, with a level filter and easiest/hardest sorting.
+- **Export to PDF:** tick questions (or *Select all shown*), give the PDF a title, choose whether to include solutions and tags, then click *Export PDF* and pick **Save as PDF** in the print window. The selection is remembered in your browser.
 - New roles and companies can be added from the *Add question* form.
 - Everyone uses **one shared username and password**. The optional *Your name* box (top right, remembered by the browser) is shown on what you add.
 
