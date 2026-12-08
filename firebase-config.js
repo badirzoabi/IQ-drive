@@ -4,10 +4,12 @@
 //  and by the Firestore security rules in firestore.rules.
 // ─────────────────────────────────────────────────────────────
 export const firebaseConfig = {
-  apiKey: "PASTE_HERE",
-  authDomain: "PASTE_HERE.firebaseapp.com",
-  projectId: "PASTE_HERE",
-  appId: "PASTE_HERE",
+  apiKey: "AIzaSyCaDY_OsBHaSRyvmoeJiQeSrRppabuQaV4",
+  authDomain: "iq-drive.firebaseapp.com",
+  projectId: "iq-drive",
+  storageBucket: "iq-drive.firebasestorage.app",
+  messagingSenderId: "150291893659",
+  appId: "1:150291893659:web:d2e26b6001a8d56f87a53e",
 };
 
 // People sign in with a plain username (e.g. "team").
