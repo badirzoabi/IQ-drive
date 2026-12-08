@@ -1,0 +1,16 @@
+rules_version = '2';
+
+// Only the one shared account can read or write anything.
+// Change the email below if you pick a different username.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isTeam() {
+      return request.auth != null
+        && request.auth.token.email == "team@iq-drive.app";
+    }
+
+    match /{document=**} {
+      allow read, write: if isTeam();
+    }
+  }
+}
