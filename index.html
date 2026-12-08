@@ -43,6 +43,8 @@
           <option value="new">Newest first</option>
           <option value="old">Oldest first</option>
           <option value="sol">Most solutions</option>
+          <option value="easy">Easiest first</option>
+          <option value="hard">Hardest first</option>
         </select>
         <label class="toggle"><input type="checkbox" id="unanswered" /> Unanswered only</label>
       </div>
@@ -54,8 +56,13 @@
         <span class="chip-label">Company</span>
         <div id="company-filters" class="chips"></div>
       </div>
+      <div class="chip-group">
+        <span class="chip-label">Level</span>
+        <div id="level-filters" class="chips"></div>
+      </div>
       <div class="result-row">
         <span id="result-count" class="muted"></span>
+        <button id="select-shown" class="link-btn">Select all shown</button>
         <button id="clear-filters" class="link-btn hidden">Clear filters</button>
       </div>
     </div>
@@ -63,7 +70,21 @@
     <main id="feed" class="feed"></main>
     <div id="feed-sentinel"></div>
     <p id="empty-state" class="empty hidden">No questions match. Try different filters, or add one.</p>
+
+    <!-- selection / export bar -->
+    <div id="sel-bar" class="sel-bar hidden">
+      <strong id="sel-count"></strong>
+      <button id="sel-clear" class="link-btn">Clear</button>
+      <span class="sel-sep"></span>
+      <input id="exp-title" placeholder="PDF title" value="Interview questions" />
+      <label><input type="checkbox" id="exp-sol" /> Include solutions</label>
+      <label><input type="checkbox" id="exp-tags" checked /> Show roles / companies / level</label>
+      <button id="exp-pdf" class="btn primary">⬇ Export PDF</button>
+    </div>
   </section>
+
+  <!-- printable export (only visible when printing) -->
+  <div id="print-area"></div>
 
   <!-- ============ ADD / EDIT QUESTION MODAL ============ -->
   <div id="q-modal" class="modal hidden" role="dialog" aria-modal="true">
@@ -74,6 +95,9 @@
       </div>
       <textarea id="q-text" rows="6" placeholder="Write the interview question… (you can paste screenshots here too)"></textarea>
       <div id="q-attach"></div>
+
+      <h3>Difficulty <span class="h3-hint">(1 = easy, 5 = very hard)</span></h3>
+      <div id="q-diff" class="diff-pick"></div>
 
       <h3>Roles</h3>
       <div id="q-roles" class="check-grid"></div>

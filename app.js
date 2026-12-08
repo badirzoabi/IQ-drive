@@ -83,9 +83,13 @@ const state = {
   questions: [],
   roles: [],
   companies: [],
-  f: { text: "", roles: new Set(), companies: new Set(), unanswered: false, sort: "new" },
+  f: { text: "", roles: new Set(), companies: new Set(), levels: new Set(), unanswered: false, sort: "new" },
   shown: PAGE,
+  selected: new Set(JSON.parse(localStorage.getItem("iq-selected") || "[]")),
 };
+const LEVELS = [1, 2, 3, 4, 5];
+const LEVEL_NAMES = { 1: "Easy", 2: "Medium-easy", 3: "Medium", 4: "Hard", 5: "Very hard" };
+const levelTag = (d) => h("span", { class: `tag level lv${d}`, title: LEVEL_NAMES[d] }, `Level ${d}/5`);
 const cards = new Map(); // questionId -> card handle
 let dataUnsubs = [];
 
@@ -176,6 +180,20 @@ function allTags(kind) {
 function renderFilterChips() {
   renderChipRow($("role-filters"), "roles", state.f.roles);
   renderChipRow($("company-filters"), "companies", state.f.companies);
+
+  const lv = state.f.levels;
+  $("level-filters").replaceChildren(...LEVELS.map((d) => {
+    const n = state.questions.filter((q) => q.difficulty === d).length;
+    return h("button", {
+      class: `chip level lv${d} ${lv.has(d) ? "on" : ""}`, title: LEVEL_NAMES[d],
+      onclick: () => {
+        lv.has(d) ? lv.delete(d) : lv.add(d);
+        state.shown = PAGE;
+        renderFilterChips();
+        renderFeed();
+      },
+    }, `${d} · ${LEVEL_NAMES[d]}`, n ? h("span", { class: "chip-n" }, ` ${n}`) : null);
+  }));
 }
 
 function renderChipRow(container, kind, selected) {
@@ -202,7 +220,7 @@ $("search").addEventListener("input", (e) => {
 $("sort").addEventListener("change", (e) => { state.f.sort = e.target.value; renderFeed(); });
 $("unanswered").addEventListener("change", (e) => { state.f.unanswered = e.target.checked; state.shown = PAGE; renderFeed(); });
 $("clear-filters").addEventListener("click", () => {
-  state.f.roles.clear(); state.f.companies.clear(); state.f.text = ""; state.f.unanswered = false;
+  state.f.roles.clear(); state.f.companies.clear(); state.f.levels.clear(); state.f.text = ""; state.f.unanswered = false;
   $("search").value = ""; $("unanswered").checked = false;
   state.shown = PAGE;
   renderFilterChips(); renderFeed();
@@ -212,6 +230,7 @@ function matches(q) {
   const f = state.f;
   if (f.roles.size && !(q.roles || []).some((r) => f.roles.has(r))) return false;
   if (f.companies.size && !(q.companies || []).some((c) => f.companies.has(c))) return false;
+  if (f.levels.size && !f.levels.has(q.difficulty)) return false;
   if (f.unanswered && (q.solutionCount || 0) > 0) return false;
   const words = searchWords();
   if (words.length) {
@@ -225,6 +244,8 @@ const sorters = {
   new: (a, b) => millis(b.createdAt) - millis(a.createdAt),
   old: (a, b) => millis(a.createdAt) - millis(b.createdAt),
   sol: (a, b) => (b.solutionCount || 0) - (a.solutionCount || 0) || millis(b.createdAt) - millis(a.createdAt),
+  easy: (a, b) => (a.difficulty || 99) - (b.difficulty || 99) || millis(b.createdAt) - millis(a.createdAt),
+  hard: (a, b) => (b.difficulty || 0) - (a.difficulty || 0) || millis(b.createdAt) - millis(a.createdAt),
 };
 
 /* ───────────────────────── feed ───────────────────────── */
@@ -253,8 +274,10 @@ function renderFeed() {
   $("empty-state").textContent = total
     ? "No questions match. Try different filters."
     : "No questions yet. Click \"＋ Add question\" to add the first one.";
-  const filtering = state.f.roles.size || state.f.companies.size || state.f.text || state.f.unanswered;
+  const filtering = state.f.roles.size || state.f.companies.size || state.f.levels.size || state.f.text || state.f.unanswered;
   $("clear-filters").classList.toggle("hidden", !filtering);
+  $("select-shown").classList.toggle("hidden", n === 0);
+  renderSelBar();
 }
 
 // infinite scroll: render more cards when the bottom comes into view
@@ -269,8 +292,12 @@ function makeCard(qid) {
   const body = h("div");
   const toggle = h("button", { class: "link-btn" });
   const panel = h("div", { class: "sol-panel hidden" });
-  const el = h("article", { class: "card" }, body, h("div", { class: "sol-toggle" }, toggle), panel);
-  const c = { qid, el, body, toggle, panel, open: false, unsub: null, sig: "" };
+  const sel = h("input", { type: "checkbox", title: "Select for PDF export" });
+  const el = h("article", { class: "card" },
+    h("label", { class: "card-select" }, sel),
+    h("div", { class: "card-main" }, body, h("div", { class: "sol-toggle" }, toggle), panel));
+  const c = { qid, el, body, toggle, panel, sel, open: false, unsub: null, sig: "" };
+  sel.addEventListener("change", () => setSelected(qid, sel.checked));
   toggle.addEventListener("click", () => toggleSolutions(c));
   cards.set(qid, c);
   return c;
@@ -279,7 +306,9 @@ function makeCard(qid) {
 function fillCard(c, q) {
   c.q = q;
   const words = searchWords();
-  const sig = JSON.stringify([q.text, q.roles, q.companies, q.imageIds, q.author, millis(q.createdAt), words]);
+  c.sel.checked = state.selected.has(q.id);
+  c.el.classList.toggle("selected", c.sel.checked);
+  const sig = JSON.stringify([q.text, q.roles, q.companies, q.difficulty, q.imageIds, q.author, millis(q.createdAt), words]);
   if (sig !== c.sig) {
     c.sig = sig;
     c.body.replaceChildren(
@@ -293,6 +322,7 @@ function fillCard(c, q) {
       q.text ? h("p", { class: "q-text" }, highlighted(q.text, words)) : null,
       renderImages(q.imageIds),
       h("div", { class: "tags" },
+        q.difficulty ? levelTag(q.difficulty) : null,
         (q.roles || []).map((r) => h("span", { class: "tag" }, r)),
         (q.companies || []).map((co) => h("span", { class: "tag company" }, "🏢 " + co)),
       ),
@@ -576,6 +606,15 @@ const qAttach = makeAttachments($("q-text"));
 $("q-attach").append(qAttach.el);
 const modalSel = { roles: new Set(), companies: new Set() };
 let editing = null;
+let modalDiff = null;
+
+function renderDiffPicker() {
+  $("q-diff").replaceChildren(...LEVELS.map((d) =>
+    h("button", {
+      type: "button", class: `lv${d} ${modalDiff === d ? "on" : ""}`, title: LEVEL_NAMES[d],
+      onclick: () => { modalDiff = modalDiff === d ? null : d; renderDiffPicker(); },
+    }, String(d))));
+}
 
 function openQuestionModal(q = null) {
   editing = q;
@@ -585,6 +624,8 @@ function openQuestionModal(q = null) {
   qAttach.set((q?.imageIds || []).map((id) => ({ id })));
   modalSel.roles = new Set(q?.roles || []);
   modalSel.companies = new Set(q?.companies || []);
+  modalDiff = q?.difficulty || null;
+  renderDiffPicker();
   $("q-error").textContent = "";
   renderModalTags();
   $("q-modal").classList.remove("hidden");
@@ -635,7 +676,7 @@ $("q-publish").addEventListener("click", async () => {
   btn.disabled = true;
   try {
     const imageIds = await saveImages(qAttach.items);
-    const data = { text, imageIds, roles: [...modalSel.roles], companies: [...modalSel.companies] };
+    const data = { text, imageIds, roles: [...modalSel.roles], companies: [...modalSel.companies], difficulty: modalDiff };
     if (editing) {
       await updateDoc(doc(db, "questions", editing.id), { ...data, updatedAt: serverTimestamp() });
       await deleteImages((editing.imageIds || []).filter((id) => !imageIds.includes(id)));
@@ -766,6 +807,103 @@ $("draw-done").addEventListener("click", () => {
   const cb = pad.cb;
   closeDrawPad();
   cb?.(data);
+});
+
+/* ───────────────────────── selection + PDF export ───────────────────────── */
+
+function saveSelection() {
+  localStorage.setItem("iq-selected", JSON.stringify([...state.selected]));
+}
+
+function setSelected(id, on) {
+  on ? state.selected.add(id) : state.selected.delete(id);
+  saveSelection();
+  const c = cards.get(id);
+  if (c) { c.sel.checked = on; c.el.classList.toggle("selected", on); }
+  renderSelBar();
+}
+
+function selectedQuestions() {
+  // keep the current sort order; drop ids of questions that were deleted
+  return state.questions.filter((q) => state.selected.has(q.id)).sort(sorters[state.f.sort]);
+}
+
+function renderSelBar() {
+  const n = selectedQuestions().length;
+  $("sel-bar").classList.toggle("hidden", n === 0);
+  document.body.classList.toggle("has-selection", n > 0);
+  $("sel-count").textContent = `${n} selected`;
+}
+
+$("select-shown").addEventListener("click", () => {
+  lastFiltered.forEach((q) => state.selected.add(q.id));
+  saveSelection();
+  renderFeed();
+});
+
+$("sel-clear").addEventListener("click", () => {
+  state.selected.clear();
+  saveSelection();
+  renderFeed();
+});
+
+$("exp-pdf").addEventListener("click", async () => {
+  const qs = selectedQuestions();
+  if (!qs.length) return;
+  const withSol = $("exp-sol").checked;
+  const withTags = $("exp-tags").checked;
+  const title = $("exp-title").value.trim() || "Interview questions";
+  const btn = $("exp-pdf");
+  btn.disabled = true;
+  btn.textContent = "Preparing…";
+
+  try {
+    const sols = withSol
+      ? await Promise.all(qs.map((q) =>
+          getDocs(query(collection(db, "questions", q.id, "solutions"), orderBy("createdAt", "asc")))
+            .then((snap) => snap.docs.map((d) => d.data()))))
+      : [];
+
+    const allIds = [...qs.flatMap((q) => q.imageIds || []), ...sols.flat().flatMap((s) => s.imageIds || [])];
+    await Promise.all(allIds.map(loadImage));
+
+    const imgs = (ids) => ids?.length
+      ? h("div", { class: "p-imgs" }, ids.map((id) => h("img", { src: imgData.get(id) || "" })))
+      : null;
+
+    const area = $("print-area");
+    area.replaceChildren(
+      h("h1", {}, title),
+      h("div", { class: "p-sub" }, `${qs.length} question${qs.length === 1 ? "" : "s"} · ${new Date().toLocaleDateString()}`),
+      ...qs.map((q, i) => h("div", { class: "p-q" },
+        h("div", { class: "p-head" }, h("span", { class: "p-num" }, `${i + 1}.`), h("div", { class: "p-text" }, q.text || "")),
+        imgs(q.imageIds),
+        withTags ? h("div", { class: "p-tags" }, [
+          q.difficulty ? `Level ${q.difficulty}/5` : null,
+          (q.roles || []).join(", ") || null,
+          (q.companies || []).length ? "Asked at: " + q.companies.join(", ") : null,
+        ].filter(Boolean).join("  ·  ")) : null,
+        withSol ? (sols[i].length
+          ? sols[i].map((s, j) => h("div", { class: "p-sol" },
+              h("div", { class: "p-sol-label" }, sols[i].length > 1 ? `Solution ${j + 1}` : "Solution"),
+              s.text ? h("div", { class: "p-text" }, s.text) : null,
+              imgs(s.imageIds)))
+          : h("div", { class: "p-sol" }, h("div", { class: "p-sol-label" }, "No solution yet")))
+        : null,
+      )),
+    );
+
+    await Promise.all([...area.querySelectorAll("img")].map((im) => im.decode().catch(() => {})));
+    const oldTitle = document.title;
+    document.title = title; // becomes the default PDF file name
+    window.print();         // choose "Save as PDF" as the printer
+    document.title = oldTitle;
+  } catch (err) {
+    console.error(err);
+    toast("Export failed: " + err.message, 5000);
+  }
+  btn.disabled = false;
+  btn.textContent = "⬇ Export PDF";
 });
 
 /* ───────────────────────── lightbox + keyboard ───────────────────────── */
