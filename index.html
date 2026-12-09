@@ -8,6 +8,8 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="apple-touch-icon" href="apple-touch-icon.png" />
   <meta name="theme-color" content="#4f46e5" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/styles/github.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -32,15 +34,26 @@
     <header class="topbar">
       <div class="brand"><img src="icon.svg" alt="" class="logo" /> IQ Drive</div>
       <div class="topbar-actions">
-        <input id="my-name" class="name-input" placeholder="Your name (optional)" title="Shown on questions and solutions you add" />
+        <input id="my-name" class="name-input" dir="auto" placeholder="Your name (optional)" title="Shown on questions and solutions you add" />
+        <button id="practice-btn" class="btn" title="Random questions from your current filters">🎯 Practice</button>
         <button id="add-btn" class="btn primary">＋ Add question</button>
-        <button id="logout-btn" class="btn ghost" title="Sign out">Sign out</button>
+        <div class="menu-wrap">
+          <button id="menu-btn" class="btn ghost" aria-label="More">⋯</button>
+          <div id="menu" class="menu hidden">
+            <button id="bin-btn">🗑 Recycle bin</button>
+            <button id="backup-btn">⬇ Download backup</button>
+            <button id="restore-btn">⬆ Restore from backup</button>
+            <input id="restore-file" type="file" accept=".json,application/json" class="hidden" />
+            <hr />
+            <button id="logout-btn">Sign out</button>
+          </div>
+        </div>
       </div>
     </header>
 
     <div class="filters">
       <div class="search-row">
-        <input id="search" type="search" placeholder="Search questions…" />
+        <input id="search" type="search" dir="auto" placeholder="Search questions and solutions…" />
         <select id="sort">
           <option value="new">Newest first</option>
           <option value="old">Oldest first</option>
@@ -48,7 +61,11 @@
           <option value="easy">Easiest first</option>
           <option value="hard">Hardest first</option>
         </select>
-        <label class="toggle"><input type="checkbox" id="unanswered" /> Unanswered only</label>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle"><input type="checkbox" id="f-unanswered" /> Unanswered</label>
+        <label class="toggle"><input type="checkbox" id="f-fav" /> ⭐ My favourites</label>
+        <label class="toggle"><input type="checkbox" id="f-notdone" /> Not practiced yet</label>
       </div>
       <div class="chip-group">
         <span class="chip-label">Role</span>
@@ -71,22 +88,19 @@
 
     <main id="feed" class="feed"></main>
     <div id="feed-sentinel"></div>
-    <p id="empty-state" class="empty hidden">No questions match. Try different filters, or add one.</p>
+    <p id="empty-state" class="empty hidden"></p>
 
     <!-- selection / export bar -->
     <div id="sel-bar" class="sel-bar hidden">
       <strong id="sel-count"></strong>
       <button id="sel-clear" class="link-btn">Clear</button>
       <span class="sel-sep"></span>
-      <input id="exp-title" placeholder="PDF title" value="Interview questions" />
+      <input id="exp-title" dir="auto" placeholder="PDF title" value="Interview questions" />
       <label><input type="checkbox" id="exp-sol" /> Include solutions</label>
       <label><input type="checkbox" id="exp-tags" checked /> Show roles / companies / level</label>
       <button id="exp-pdf" class="btn primary">⬇ Export PDF</button>
     </div>
   </section>
-
-  <!-- printable export (only visible when printing) -->
-  <div id="print-area"></div>
 
   <!-- ============ ADD / EDIT QUESTION MODAL ============ -->
   <div id="q-modal" class="modal hidden" role="dialog" aria-modal="true">
@@ -95,7 +109,7 @@
         <h2 id="q-modal-title">Add question</h2>
         <button class="icon-btn" data-close="q-modal" aria-label="Close">✕</button>
       </div>
-      <textarea id="q-text" rows="6" placeholder="Write the interview question… (you can paste screenshots here too)"></textarea>
+      <div id="q-editor"></div>
       <div id="q-attach"></div>
 
       <h3>Difficulty <span class="h3-hint">(1 = easy, 5 = very hard)</span></h3>
@@ -104,14 +118,14 @@
       <h3>Roles</h3>
       <div id="q-roles" class="check-grid"></div>
       <div class="add-tag-row">
-        <input id="new-role" placeholder="Add another role…" />
+        <input id="new-role" dir="auto" placeholder="Add another role…" />
         <button class="btn small" id="new-role-btn" type="button">Add</button>
       </div>
 
       <h3>Heard at company</h3>
       <div id="q-companies" class="check-grid"></div>
       <div class="add-tag-row">
-        <input id="new-company" placeholder="Add another company…" />
+        <input id="new-company" dir="auto" placeholder="Add another company…" />
         <button class="btn small" id="new-company-btn" type="button">Add</button>
       </div>
 
@@ -119,6 +133,43 @@
       <div class="modal-foot">
         <button class="btn ghost" data-close="q-modal">Cancel</button>
         <button class="btn primary" id="q-publish">Publish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ PRACTICE MODE ============ -->
+  <div id="practice-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card practice-card">
+      <div class="modal-head">
+        <h2>🎯 Practice</h2>
+        <button class="icon-btn" data-close="practice-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="practice-info">
+        <span id="practice-pool" class="muted"></span>
+        <label class="toggle"><input type="checkbox" id="practice-skip" checked /> Skip practiced</label>
+      </div>
+      <div id="practice-body"></div>
+      <div id="practice-sols" class="sol-panel"></div>
+      <div class="modal-foot">
+        <button class="btn" id="practice-reveal">Show solution</button>
+        <button class="btn" id="practice-done">✔ Mark practiced</button>
+        <button class="btn primary" id="practice-next">Next ▶</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ RECYCLE BIN ============ -->
+  <div id="bin-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>🗑 Recycle bin</h2>
+        <button class="icon-btn" data-close="bin-modal" aria-label="Close">✕</button>
+      </div>
+      <p class="muted small">Deleted questions and solutions stay here for 30 days, then they are removed for good.</p>
+      <div id="bin-list" class="bin-list"></div>
+      <div class="modal-foot">
+        <button class="btn ghost danger-text" id="bin-empty">Empty bin now</button>
+        <button class="btn" data-close="bin-modal">Close</button>
       </div>
     </div>
   </div>
@@ -151,7 +202,10 @@
   <!-- ============ LIGHTBOX ============ -->
   <div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt="" /></div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden"><span id="toast-msg"></span><button id="toast-action" class="toast-action hidden"></button></div>
+
+  <!-- printable export (only visible when printing) -->
+  <div id="print-area"></div>
 
   <script type="module" src="app.js"></script>
 </body>

@@ -3,10 +3,12 @@ import {
   getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  getFirestore, collection, doc, addDoc, getDoc, getDocs, setDoc, updateDoc,
-  onSnapshot, query, orderBy, serverTimestamp, arrayUnion, increment, writeBatch,
+  getFirestore, collection, collectionGroup, doc, addDoc, getDoc, getDocs, setDoc, updateDoc,
+  onSnapshot, query, where, orderBy, serverTimestamp, arrayUnion, increment, writeBatch,
+  deleteField, Timestamp,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig, LOGIN_DOMAIN } from "./firebase-config.js";
+import { renderRich, FORMAT_HELP } from "./richtext.js";
 
 /* ───────────────────────── constants ───────────────────────── */
 
@@ -20,8 +22,13 @@ const DEFAULT_COMPANIES = [
   "Google", "Amazon (Annapurna)", "Microsoft", "Mobileye", "Hailo", "Arm",
   "Synopsys", "Cadence", "Samsung", "MediaTek",
 ];
-const PAGE = 25;                 // questions rendered per "page" while scrolling
-const MAX_IMG_CHARS = 700_000;   // keep each image well under Firestore's 1 MiB doc limit
+const SHARED_USERNAMES = ["team"];   // logins shared by several people (no automatic name)
+const PAGE = 25;                     // questions rendered per "page" while scrolling
+const MAX_IMG_CHARS = 700_000;       // keep each image well under Firestore's 1 MiB doc limit
+const BIN_DAYS = 30;                 // recycle-bin retention
+const DAY = 86_400_000;
+const LEVELS = [1, 2, 3, 4, 5];
+const LEVEL_NAMES = { 1: "Easy", 2: "Medium-easy", 3: "Medium", 4: "Hard", 5: "Very hard" };
 
 /* ───────────────────────── firebase ───────────────────────── */
 
@@ -30,6 +37,7 @@ const app = configured ? initializeApp(firebaseConfig) : null;
 const auth = configured ? getAuth(app) : null;
 const db = configured ? getFirestore(app) : null;
 const tagsRef = () => doc(db, "meta", "tags");
+const qRef = (id) => doc(db, "questions", id);
 
 /* ───────────────────────── helpers ───────────────────────── */
 
@@ -47,56 +55,67 @@ function h(tag, attrs = {}, ...kids) {
   return el;
 }
 
-function toast(msg, ms = 2500) {
-  const t = $("toast");
-  t.textContent = msg;
-  t.classList.remove("hidden");
+function toast(msg, ms = 2500, action = null) {
+  $("toast-msg").textContent = msg;
+  const b = $("toast-action");
+  b.classList.toggle("hidden", !action);
+  if (action) {
+    b.textContent = action.label;
+    b.onclick = () => { $("toast").classList.add("hidden"); action.fn(); };
+  }
+  $("toast").classList.remove("hidden");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.add("hidden"), ms);
+  toast._t = setTimeout(() => $("toast").classList.add("hidden"), ms);
 }
 
+const fail = (err) => { console.error(err); toast("Failed: " + (err.code || err.message), 5000); };
 const millis = (ts) => (ts?.toMillis ? ts.toMillis() : Date.now());
 const fmtDate = (ts) =>
   new Date(millis(ts)).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+const snippet = (t, n = 160) => (t || "(drawing only)").replace(/\s+/g, " ").trim().slice(0, n);
 
-const myName = () => $("my-name").value.trim();
+const currentUsername = () => auth?.currentUser?.email?.split("@")[0] || "";
+const myName = () => {
+  const typed = $("my-name").value.trim();
+  if (typed) return typed;
+  const u = currentUsername();
+  return SHARED_USERNAMES.includes(u) ? "" : u;
+};
 
-function searchWords() {
-  return state.f.text.toLowerCase().split(/\s+/).filter(Boolean);
+/** A Set persisted in this browser's localStorage. */
+function localSet(key) {
+  const s = new Set(JSON.parse(localStorage.getItem(key) || "[]"));
+  s.save = () => localStorage.setItem(key, JSON.stringify([...s]));
+  return s;
 }
+const favs = localSet("iq-fav");
+const done = localSet("iq-done");
 
-/** Text node(s) with search words wrapped in <mark>. */
-function highlighted(text, words) {
-  if (!words.length || !text) return document.createTextNode(text || "");
-  const esc = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const re = new RegExp(`(${esc.join("|")})`, "gi");
-  const frag = document.createDocumentFragment();
-  text.split(re).forEach((part, i) => frag.append(i % 2 ? h("mark", {}, part) : part));
-  return frag;
-}
-
-const ciIncludes = (list, v) => list.some((x) => x.toLowerCase() === v.toLowerCase());
+const searchWords = () => state.f.text.toLowerCase().split(/\s+/).filter(Boolean);
+const levelTag = (d) => h("span", { class: `tag level lv${d}`, title: LEVEL_NAMES[d] }, `Level ${d}/5`);
 
 /* ───────────────────────── state ───────────────────────── */
 
 const state = {
-  questions: [],
+  all: [],          // every question doc, including ones in the recycle bin
+  questions: [],    // live questions only
   roles: [],
   companies: [],
-  f: { text: "", roles: new Set(), companies: new Set(), levels: new Set(), unanswered: false, sort: "new" },
+  solText: new Map(), // questionId -> all solution text (for search)
+  f: {
+    text: "", roles: new Set(), companies: new Set(), levels: new Set(),
+    unanswered: false, fav: false, notdone: false, sort: "new",
+  },
   shown: PAGE,
-  selected: new Set(JSON.parse(localStorage.getItem("iq-selected") || "[]")),
+  selected: localSet("iq-selected"),
 };
-const LEVELS = [1, 2, 3, 4, 5];
-const LEVEL_NAMES = { 1: "Easy", 2: "Medium-easy", 3: "Medium", 4: "Hard", 5: "Very hard" };
-const levelTag = (d) => h("span", { class: `tag level lv${d}`, title: LEVEL_NAMES[d] }, `Level ${d}/5`);
 const cards = new Map(); // questionId -> card handle
 let dataUnsubs = [];
 
 /* ───────────────────────── auth ───────────────────────── */
 
 $("my-name").value = localStorage.getItem("iq-name") || "";
-$("my-name").addEventListener("input", () => localStorage.setItem("iq-name", myName()));
+$("my-name").addEventListener("input", () => localStorage.setItem("iq-name", $("my-name").value.trim()));
 
 if (!configured) {
   $("login-view").classList.remove("hidden");
@@ -106,6 +125,7 @@ if (!configured) {
     if (user) {
       $("login-view").classList.add("hidden");
       $("app-view").classList.remove("hidden");
+      $("my-name").placeholder = myName() ? `Your name (${myName()})` : "Your name (optional)";
       startData();
     } else {
       stopData();
@@ -129,12 +149,12 @@ $("login-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("logout-btn").addEventListener("click", () => signOut(auth));
-
 /* ───────────────────────── live data ───────────────────────── */
 
 function startData() {
   stopData();
+  let firstLoad = true;
+
   dataUnsubs.push(onSnapshot(tagsRef(), (snap) => {
     if (!snap.exists()) {
       setDoc(tagsRef(), { roles: DEFAULT_ROLES, companies: DEFAULT_COMPANIES });
@@ -149,10 +169,28 @@ function startData() {
 
   const q = query(collection(db, "questions"), orderBy("createdAt", "desc"));
   dataUnsubs.push(onSnapshot(q, (snap) => {
-    state.questions = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+    state.all = snap.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+    state.questions = state.all.filter((x) => !x.deletedAt);
     renderFilterChips();
     renderFeed();
+    if (isOpen("bin-modal")) renderBin();
+    if (firstLoad) {
+      firstLoad = false;
+      handleHash();
+      purgeOld().catch((err) => console.warn("purge failed", err));
+    }
   }, onDataError));
+
+  // all solution texts, so search also finds words that only appear in solutions
+  dataUnsubs.push(onSnapshot(collectionGroup(db, "solutions"), (snap) => {
+    const m = new Map();
+    snap.docs.forEach((d) => {
+      const id = d.ref.parent.parent.id;
+      m.set(id, (m.get(id) || "") + " " + (d.data().text || ""));
+    });
+    state.solText = m;
+    if (state.f.text) renderFeed();
+  }, (err) => console.warn("Solution search unavailable (re-publish firestore.rules?)", err)));
 }
 
 function stopData() {
@@ -177,6 +215,12 @@ function allTags(kind) {
   return [...base, ...[...extra].sort()];
 }
 
+function refilter() {
+  state.shown = PAGE;
+  renderFilterChips();
+  renderFeed();
+}
+
 function renderFilterChips() {
   renderChipRow($("role-filters"), "roles", state.f.roles);
   renderChipRow($("company-filters"), "companies", state.f.companies);
@@ -186,12 +230,7 @@ function renderFilterChips() {
     const n = state.questions.filter((q) => q.difficulty === d).length;
     return h("button", {
       class: `chip level lv${d} ${lv.has(d) ? "on" : ""}`, title: LEVEL_NAMES[d],
-      onclick: () => {
-        lv.has(d) ? lv.delete(d) : lv.add(d);
-        state.shown = PAGE;
-        renderFilterChips();
-        renderFeed();
-      },
+      onclick: () => { lv.has(d) ? lv.delete(d) : lv.add(d); refilter(); },
     }, `${d} · ${LEVEL_NAMES[d]}`, n ? h("span", { class: "chip-n" }, ` ${n}`) : null);
   }));
 }
@@ -202,12 +241,7 @@ function renderChipRow(container, kind, selected) {
   container.replaceChildren(...allTags(kind).map((t) =>
     h("button", {
       class: `chip ${kind === "companies" ? "company" : ""} ${selected.has(t) ? "on" : ""}`,
-      onclick: () => {
-        selected.has(t) ? selected.delete(t) : selected.add(t);
-        state.shown = PAGE;
-        renderFilterChips();
-        renderFeed();
-      },
+      onclick: () => { selected.has(t) ? selected.delete(t) : selected.add(t); refilter(); },
     }, t, counts[t] ? h("span", { class: "chip-n" }, ` ${counts[t]}`) : null)
   ));
 }
@@ -218,13 +252,19 @@ $("search").addEventListener("input", (e) => {
   searchTimer = setTimeout(() => { state.f.text = e.target.value.trim(); state.shown = PAGE; renderFeed(); }, 150);
 });
 $("sort").addEventListener("change", (e) => { state.f.sort = e.target.value; renderFeed(); });
-$("unanswered").addEventListener("change", (e) => { state.f.unanswered = e.target.checked; state.shown = PAGE; renderFeed(); });
-$("clear-filters").addEventListener("click", () => {
-  state.f.roles.clear(); state.f.companies.clear(); state.f.levels.clear(); state.f.text = ""; state.f.unanswered = false;
-  $("search").value = ""; $("unanswered").checked = false;
-  state.shown = PAGE;
-  renderFilterChips(); renderFeed();
-});
+for (const [id, key] of [["f-unanswered", "unanswered"], ["f-fav", "fav"], ["f-notdone", "notdone"]]) {
+  $(id).addEventListener("change", (e) => { state.f[key] = e.target.checked; state.shown = PAGE; renderFeed(); });
+}
+
+function clearFilters() {
+  const f = state.f;
+  f.roles.clear(); f.companies.clear(); f.levels.clear();
+  f.text = ""; f.unanswered = f.fav = f.notdone = false;
+  $("search").value = "";
+  ["f-unanswered", "f-fav", "f-notdone"].forEach((id) => ($(id).checked = false));
+  refilter();
+}
+$("clear-filters").addEventListener("click", clearFilters);
 
 function matches(q) {
   const f = state.f;
@@ -232,9 +272,12 @@ function matches(q) {
   if (f.companies.size && !(q.companies || []).some((c) => f.companies.has(c))) return false;
   if (f.levels.size && !f.levels.has(q.difficulty)) return false;
   if (f.unanswered && (q.solutionCount || 0) > 0) return false;
+  if (f.fav && !favs.has(q.id)) return false;
+  if (f.notdone && done.has(q.id)) return false;
   const words = searchWords();
   if (words.length) {
-    const hay = [q.text, q.author, ...(q.roles || []), ...(q.companies || [])].join(" ").toLowerCase();
+    const hay = [q.text, q.author, ...(q.roles || []), ...(q.companies || []), state.solText.get(q.id)]
+      .join(" ").toLowerCase();
     if (!words.every((w) => hay.includes(w))) return false;
   }
   return true;
@@ -274,7 +317,8 @@ function renderFeed() {
   $("empty-state").textContent = total
     ? "No questions match. Try different filters."
     : "No questions yet. Click \"＋ Add question\" to add the first one.";
-  const filtering = state.f.roles.size || state.f.companies.size || state.f.levels.size || state.f.text || state.f.unanswered;
+  const f = state.f;
+  const filtering = f.roles.size || f.companies.size || f.levels.size || f.text || f.unanswered || f.fav || f.notdone;
   $("clear-filters").classList.toggle("hidden", !filtering);
   $("select-shown").classList.toggle("hidden", n === 0);
   renderSelBar();
@@ -293,10 +337,10 @@ function makeCard(qid) {
   const toggle = h("button", { class: "link-btn" });
   const panel = h("div", { class: "sol-panel hidden" });
   const sel = h("input", { type: "checkbox", title: "Select for PDF export" });
-  const el = h("article", { class: "card" },
+  const el = h("article", { class: "card", id: `q-${qid}` },
     h("label", { class: "card-select" }, sel),
     h("div", { class: "card-main" }, body, h("div", { class: "sol-toggle" }, toggle), panel));
-  const c = { qid, el, body, toggle, panel, sel, open: false, unsub: null, sig: "" };
+  const c = { qid, el, body, toggle, panel, sel, open: false, unsub: null, sig: "", solDocs: null };
   sel.addEventListener("change", () => setSelected(qid, sel.checked));
   toggle.addEventListener("click", () => toggleSolutions(c));
   cards.set(qid, c);
@@ -305,21 +349,32 @@ function makeCard(qid) {
 
 function fillCard(c, q) {
   c.q = q;
-  const words = searchWords();
   c.sel.checked = state.selected.has(q.id);
   c.el.classList.toggle("selected", c.sel.checked);
-  const sig = JSON.stringify([q.text, q.roles, q.companies, q.difficulty, q.imageIds, q.author, millis(q.createdAt), words]);
+  const words = searchWords();
+  const isFav = favs.has(q.id), isDone = done.has(q.id);
+  const sig = JSON.stringify([q.text, q.roles, q.companies, q.difficulty, q.imageIds, q.author,
+    millis(q.createdAt), !!q.updatedAt, words, isFav, isDone]);
   if (sig !== c.sig) {
     c.sig = sig;
     c.body.replaceChildren(
       h("div", { class: "card-meta" },
         h("span", {}, [q.author ? `${q.author} · ` : "", fmtDate(q.createdAt), q.updatedAt ? " · edited" : ""].join("")),
         h("span", { class: "card-actions" },
+          h("button", {
+            class: `icon-toggle fav ${isFav ? "on" : ""}`, title: isFav ? "Remove from my favourites" : "Add to my favourites",
+            onclick: () => toggleLocal(favs, q.id),
+          }, isFav ? "★" : "☆"),
+          h("button", {
+            class: `icon-toggle done ${isDone ? "on" : ""}`, title: isDone ? "Practiced (click to undo)" : "Mark as practiced",
+            onclick: () => toggleLocal(done, q.id),
+          }, isDone ? "✔ Practiced" : "✔"),
+          h("button", { class: "link-btn", title: "Copy a link to this question", onclick: () => copyLink(q.id) }, "🔗"),
           h("button", { class: "link-btn", onclick: () => openQuestionModal(c.q) }, "Edit"),
           h("button", { class: "link-btn danger", onclick: () => deleteQuestion(c.q) }, "Delete"),
         ),
       ),
-      q.text ? h("p", { class: "q-text" }, highlighted(q.text, words)) : null,
+      q.text ? h("div", { class: "q-text" }, renderRich(q.text, words)) : null,
       renderImages(q.imageIds),
       h("div", { class: "tags" },
         q.difficulty ? levelTag(q.difficulty) : null,
@@ -328,7 +383,14 @@ function fillCard(c, q) {
       ),
     );
   }
+  if (c.open && c.solDocs && c.lastBest !== (q.bestSolutionId || null)) renderSolList(c);
   updateToggle(c);
+}
+
+function toggleLocal(set, id) {
+  set.has(id) ? set.delete(id) : set.add(id);
+  set.save();
+  renderFeed();
 }
 
 function updateToggle(c) {
@@ -344,9 +406,9 @@ function toggleSolutions(c) {
   c.open = !c.open;
   updateToggle(c);
   c.panel.classList.toggle("hidden", !c.open);
-  if (!c.open) { c.unsub?.(); c.unsub = null; c.panel.replaceChildren(); return; }
+  if (!c.open) { c.unsub?.(); c.unsub = null; c.solDocs = null; c.panel.replaceChildren(); return; }
 
-  const list = h("div", { class: "sol-panel" });
+  c.solList = h("div", { class: "sol-panel hidden" });
   const composer = makeComposer("Write a solution… (paste screenshots too)", 4);
   const publish = h("button", { class: "btn primary small" }, "Publish solution");
   publish.addEventListener("click", async () => {
@@ -355,43 +417,62 @@ function toggleSolutions(c) {
     publish.disabled = true;
     try {
       const imageIds = await saveImages(composer.attach.items);
-      const qRef = doc(db, "questions", c.qid);
       const b = writeBatch(db);
-      b.set(doc(collection(qRef, "solutions")), {
+      b.set(doc(collection(qRef(c.qid), "solutions")), {
         text, imageIds, author: myName(), createdAt: serverTimestamp(),
       });
-      b.update(qRef, { solutionCount: increment(1) });
+      b.update(qRef(c.qid), { solutionCount: increment(1) });
       await b.commit();
       composer.reset();
       toast("Solution published");
-    } catch (err) { console.error(err); toast("Failed: " + err.message, 5000); }
+    } catch (err) { fail(err); }
     publish.disabled = false;
   });
 
-  c.panel.replaceChildren(list, h("div", { class: "sol-compose" },
+  c.panel.replaceChildren(c.solList, h("div", { class: "sol-compose" },
     composer.el, h("div", { class: "sol-compose-foot" }, publish)));
 
-  const sq = query(collection(db, "questions", c.qid, "solutions"), orderBy("createdAt", "asc"));
-  c.unsub = onSnapshot(sq, (snap) => {
-    const words = searchWords();
-    list.replaceChildren(...snap.docs.map((d) => renderSolution(c, d.id, d.data({ serverTimestamps: "estimate" }), words)));
-    list.classList.toggle("hidden", snap.empty);
-  }, onDataError);
+  const sq = query(collection(qRef(c.qid), "solutions"), orderBy("createdAt", "asc"));
+  c.unsub = onSnapshot(sq, (snap) => { c.solDocs = snap.docs; renderSolList(c); }, onDataError);
 }
 
-function renderSolution(c, sid, s, words) {
-  const box = h("div", { class: "solution" });
-  const view = () => box.replaceChildren(
+function renderSolList(c) {
+  const best = c.q.bestSolutionId || null;
+  const words = searchWords();
+  const docs = [...c.solDocs].sort((a, b) => (b.id === best) - (a.id === best));
+  c.solList.replaceChildren(...docs.map((d) =>
+    renderSolution(c, d.id, d.data({ serverTimestamps: "estimate" }), words, d.id === best)));
+  c.solList.classList.toggle("hidden", !docs.length);
+  c.lastBest = best;
+}
+
+/** Read-only view of a solution (used in the feed, practice mode). */
+function solutionView(s, words, isBest, actions = null) {
+  return h("div", { class: `solution ${isBest ? "best" : ""}` },
     h("div", { class: "card-meta" },
-      h("span", {}, `${s.author ? s.author + " · " : ""}${fmtDate(s.createdAt)}${s.updatedAt ? " · edited" : ""}`),
-      h("span", { class: "card-actions" },
-        h("button", { class: "link-btn", onclick: edit }, "Edit"),
-        h("button", { class: "link-btn danger", onclick: remove }, "Delete"),
-      ),
+      h("span", {},
+        isBest ? h("span", { class: "best-badge" }, "★ Best") : null,
+        `${s.author ? s.author + " · " : ""}${fmtDate(s.createdAt)}${s.updatedAt ? " · edited" : ""}`),
+      actions,
     ),
-    s.text ? h("p", { class: "q-text" }, highlighted(s.text, words)) : null,
+    s.text ? h("div", { class: "q-text" }, renderRich(s.text, words)) : null,
     renderImages(s.imageIds),
   );
+}
+
+function renderSolution(c, sid, s, words, isBest) {
+  const box = h("div");
+  const solRef = doc(qRef(c.qid), "solutions", sid);
+
+  const view = () => box.replaceChildren(solutionView(s, words, isBest,
+    h("span", { class: "card-actions" },
+      h("button", {
+        class: "link-btn", title: isBest ? "Remove the 'best' mark" : "Mark as the best solution",
+        onclick: () => updateDoc(qRef(c.qid), { bestSolutionId: isBest ? null : sid }).catch(fail),
+      }, isBest ? "Unmark best" : "★ Mark best"),
+      h("button", { class: "link-btn", onclick: edit }, "Edit"),
+      h("button", { class: "link-btn danger", onclick: remove }, "Delete"),
+    )));
 
   function edit() {
     const composer = makeComposer("", 4);
@@ -402,49 +483,151 @@ function renderSolution(c, sid, s, words) {
       save.disabled = true;
       try {
         const imageIds = await saveImages(composer.attach.items);
-        await updateDoc(doc(db, "questions", c.qid, "solutions", sid), {
-          text: composer.ta.value.trim(), imageIds, updatedAt: serverTimestamp(),
-        });
+        await updateDoc(solRef, { text: composer.ta.value.trim(), imageIds, updatedAt: serverTimestamp() });
         await deleteImages((s.imageIds || []).filter((id) => !imageIds.includes(id)));
-      } catch (err) { console.error(err); toast("Failed: " + err.message, 5000); save.disabled = false; }
+      } catch (err) { fail(err); save.disabled = false; }
     });
-    box.replaceChildren(composer.el, h("div", { class: "modal-foot" },
-      h("button", { class: "btn ghost small", onclick: view }, "Cancel"), save));
+    box.replaceChildren(h("div", { class: "solution" }, composer.el, h("div", { class: "modal-foot" },
+      h("button", { class: "btn ghost small", onclick: view }, "Cancel"), save)));
   }
 
   async function remove() {
-    if (!confirm("Delete this solution?")) return;
-    const b = writeBatch(db);
-    b.delete(doc(db, "questions", c.qid, "solutions", sid));
-    b.update(doc(db, "questions", c.qid), { solutionCount: increment(-1) });
-    (s.imageIds || []).forEach((id) => b.delete(doc(db, "images", id)));
-    await b.commit();
+    const t = { qid: c.qid, sid, data: s, qText: snippet(c.q.text, 140) };
+    try {
+      const b = writeBatch(db);
+      b.set(doc(db, "trash", sid), { kind: "solution", ...t, deletedAt: serverTimestamp() });
+      b.delete(solRef);
+      b.update(qRef(c.qid), { solutionCount: increment(-1), ...(isBest ? { bestSolutionId: null } : {}) });
+      await b.commit();
+      toast("Solution moved to the recycle bin", 7000, { label: "Undo", fn: () => restoreSolution({ id: sid, ...t }) });
+    } catch (err) { fail(err); }
   }
 
   view();
   return box;
 }
 
-/* ───────────────────────── delete question ───────────────────────── */
+/* ───────────────────────── delete / recycle bin ───────────────────────── */
 
 async function deleteQuestion(q) {
-  if (!confirm("Delete this question and all its solutions?")) return;
   try {
-    const qRef = doc(db, "questions", q.id);
-    const sols = await getDocs(collection(qRef, "solutions"));
-    const refs = [qRef, ...(q.imageIds || []).map((id) => doc(db, "images", id))];
-    sols.forEach((s) => {
-      refs.push(s.ref);
-      (s.data().imageIds || []).forEach((id) => refs.push(doc(db, "images", id)));
-    });
-    for (let i = 0; i < refs.length; i += 400) {
-      const b = writeBatch(db);
-      refs.slice(i, i + 400).forEach((r) => b.delete(r));
-      await b.commit();
-    }
-    toast("Question deleted");
-  } catch (err) { console.error(err); toast("Failed: " + err.message, 5000); }
+    await updateDoc(qRef(q.id), { deletedAt: serverTimestamp() });
+    toast("Question moved to the recycle bin", 7000, { label: "Undo", fn: () => restoreQuestion(q.id) });
+  } catch (err) { fail(err); }
 }
+
+const restoreQuestion = (id) => updateDoc(qRef(id), { deletedAt: deleteField() }).catch(fail);
+
+async function restoreSolution(t) {
+  try {
+    const b = writeBatch(db);
+    b.set(doc(qRef(t.qid), "solutions", t.sid), t.data);
+    b.delete(doc(db, "trash", t.id));
+    b.update(qRef(t.qid), { solutionCount: increment(1) });
+    await b.commit();
+    trashItems = trashItems.filter((x) => x.id !== t.id);
+    if (isOpen("bin-modal")) renderBin();
+    toast("Solution restored");
+  } catch (err) { fail(err); }
+}
+
+/** Remove a question for good: its solutions, binned solutions and all their images. */
+async function hardDeleteQuestion(q) {
+  const ref = qRef(q.id);
+  const [sols, trashed] = await Promise.all([
+    getDocs(collection(ref, "solutions")),
+    getDocs(query(collection(db, "trash"), where("qid", "==", q.id))),
+  ]);
+  const refs = [ref, ...(q.imageIds || []).map((id) => doc(db, "images", id))];
+  sols.forEach((s) => { refs.push(s.ref); (s.data().imageIds || []).forEach((id) => refs.push(doc(db, "images", id))); });
+  trashed.forEach((t) => { refs.push(t.ref); (t.data().data?.imageIds || []).forEach((id) => refs.push(doc(db, "images", id))); });
+  for (let i = 0; i < refs.length; i += 400) {
+    const b = writeBatch(db);
+    refs.slice(i, i + 400).forEach((r) => b.delete(r));
+    await b.commit();
+  }
+  trashItems = trashItems.filter((t) => t.qid !== q.id);
+}
+
+async function hardDeleteTrash(t) {
+  const b = writeBatch(db);
+  b.delete(doc(db, "trash", t.id));
+  (t.data?.imageIds || []).forEach((id) => b.delete(doc(db, "images", id)));
+  await b.commit();
+  trashItems = trashItems.filter((x) => x.id !== t.id);
+}
+
+let trashItems = [];
+async function loadTrash() {
+  const s = await getDocs(collection(db, "trash"));
+  trashItems = s.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+}
+
+/** Delete bin items older than BIN_DAYS (runs once after sign-in). */
+async function purgeOld() {
+  await loadTrash();
+  const cutoff = Date.now() - BIN_DAYS * DAY;
+  for (const q of state.all.filter((x) => x.deletedAt && millis(x.deletedAt) < cutoff)) await hardDeleteQuestion(q);
+  for (const t of trashItems.filter((x) => millis(x.deletedAt) < cutoff)) await hardDeleteTrash(t);
+}
+
+function binEntries() {
+  const qs = state.all.filter((q) => q.deletedAt).map((q) => ({ kind: "question", at: q.deletedAt, text: q.text, q }));
+  const ss = trashItems.map((t) => ({ kind: "solution", at: t.deletedAt, text: t.data?.text, t }));
+  return [...qs, ...ss].sort((a, b) => millis(b.at) - millis(a.at));
+}
+
+function renderBin() {
+  const items = binEntries();
+  const live = new Set(state.all.map((q) => q.id));
+  $("bin-empty").disabled = !items.length;
+  if (!items.length) { $("bin-list").replaceChildren(h("p", { class: "empty" }, "The recycle bin is empty.")); return; }
+
+  $("bin-list").replaceChildren(...items.map((it) => {
+    const daysLeft = Math.max(0, Math.ceil((millis(it.at) + BIN_DAYS * DAY - Date.now()) / DAY));
+    const orphan = it.kind === "solution" && !live.has(it.t.qid);
+    const restore = h("button", {
+      class: "btn small", disabled: orphan, title: orphan ? "Its question was deleted for good" : null,
+      onclick: () => (it.kind === "question" ? restoreQuestion(it.q.id) : restoreSolution(it.t)),
+    }, "Restore");
+    const forever = h("button", {
+      class: "btn small ghost danger-text",
+      onclick: async () => {
+        if (!confirm("Delete this for good? This cannot be undone.")) return;
+        try {
+          it.kind === "question" ? await hardDeleteQuestion(it.q) : await hardDeleteTrash(it.t);
+          renderBin();
+        } catch (err) { fail(err); }
+      },
+    }, "Delete forever");
+    return h("div", { class: "bin-row" },
+      h("div", { class: "bin-main" },
+        h("span", { class: `bin-kind ${it.kind}` }, it.kind === "question" ? "Question" : "Solution"),
+        h("div", { class: "bin-text", dir: "auto" }, snippet(it.text)),
+        it.kind === "solution" ? h("div", { class: "muted small", dir: "auto" }, "On: " + snippet(it.t.qText, 90)) : null,
+        h("div", { class: "muted small" }, `Deleted ${fmtDate(it.at)} · removed for good in ${daysLeft} day${daysLeft === 1 ? "" : "s"}`),
+      ),
+      h("div", { class: "bin-actions" }, restore, forever),
+    );
+  }));
+}
+
+$("bin-btn").addEventListener("click", async () => {
+  closeMenu();
+  $("bin-list").replaceChildren(h("p", { class: "muted" }, "Loading…"));
+  openModal("bin-modal");
+  try { await loadTrash(); renderBin(); } catch (err) { fail(err); }
+});
+
+$("bin-empty").addEventListener("click", async () => {
+  const items = binEntries();
+  if (!items.length || !confirm(`Delete all ${items.length} item(s) in the bin for good? This cannot be undone.`)) return;
+  try {
+    for (const it of items) it.kind === "question" ? await hardDeleteQuestion(it.q) : await hardDeleteTrash(it.t);
+    renderBin();
+    toast("Recycle bin emptied");
+  } catch (err) { fail(err); }
+});
 
 /* ───────────────────────── images ───────────────────────── */
 
@@ -541,7 +724,32 @@ async function fileToDataURL(file) {
   }
 }
 
-/* ───────────────────────── composer (text + drawings/images) ───────────────────────── */
+/* ───────────────────────── editor (write / preview) + attachments ───────────────────────── */
+
+function makeEditor(placeholder, rows) {
+  const ta = h("textarea", { rows, placeholder, dir: "auto" });
+  const preview = h("div", { class: "preview hidden" });
+  const tabW = h("button", { type: "button", class: "tab on" }, "Write");
+  const tabP = h("button", { type: "button", class: "tab" }, "Preview");
+  const show = (p) => {
+    tabW.classList.toggle("on", !p); tabP.classList.toggle("on", p);
+    ta.classList.toggle("hidden", p); preview.classList.toggle("hidden", !p);
+    if (p) preview.replaceChildren(ta.value.trim() ? renderRich(ta.value) : h("p", { class: "muted" }, "Nothing to preview."));
+    else ta.focus();
+  };
+  tabW.addEventListener("click", () => show(false));
+  tabP.addEventListener("click", () => show(true));
+  // Tab inserts spaces (handy for code); Shift+Tab still leaves the box
+  ta.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || e.shiftKey) return;
+    e.preventDefault();
+    ta.setRangeText("  ", ta.selectionStart, ta.selectionEnd, "end");
+  });
+  const el = h("div", { class: "editor" },
+    h("div", { class: "editor-tabs" }, tabW, tabP, h("span", { class: "fmt-help", dir: "ltr" }, FORMAT_HELP)),
+    ta, preview);
+  return { el, ta, showWrite: () => show(false) };
+}
 
 function makeAttachments(pasteTarget) {
   let items = []; // { id } for saved images, { data } for new ones
@@ -591,18 +799,21 @@ function makeAttachments(pasteTarget) {
 }
 
 function makeComposer(placeholder, rows) {
-  const ta = h("textarea", { rows, placeholder });
-  const attach = makeAttachments(ta);
+  const editor = makeEditor(placeholder, rows);
+  const attach = makeAttachments(editor.ta);
   return {
-    el: h("div", {}, ta, attach.el),
-    ta, attach,
-    reset() { ta.value = ""; attach.clear(); },
+    el: h("div", {}, editor.el, attach.el),
+    ta: editor.ta, attach,
+    reset() { editor.ta.value = ""; attach.clear(); editor.showWrite(); },
   };
 }
 
 /* ───────────────────────── add / edit question modal ───────────────────────── */
 
-const qAttach = makeAttachments($("q-text"));
+const qEditor = makeEditor("Write the interview question… (paste screenshots too)", 7);
+$("q-editor").append(qEditor.el);
+const qText = qEditor.ta;
+const qAttach = makeAttachments(qText);
 $("q-attach").append(qAttach.el);
 const modalSel = { roles: new Set(), companies: new Set() };
 let editing = null;
@@ -620,7 +831,8 @@ function openQuestionModal(q = null) {
   editing = q;
   $("q-modal-title").textContent = q ? "Edit question" : "Add question";
   $("q-publish").textContent = q ? "Save" : "Publish";
-  $("q-text").value = q?.text || "";
+  qText.value = q?.text || "";
+  qEditor.showWrite();
   qAttach.set((q?.imageIds || []).map((id) => ({ id })));
   modalSel.roles = new Set(q?.roles || []);
   modalSel.companies = new Set(q?.companies || []);
@@ -628,8 +840,8 @@ function openQuestionModal(q = null) {
   renderDiffPicker();
   $("q-error").textContent = "";
   renderModalTags();
-  $("q-modal").classList.remove("hidden");
-  $("q-text").focus();
+  openModal("q-modal");
+  qText.focus();
 }
 
 function renderModalTags() {
@@ -668,7 +880,7 @@ $("new-company").addEventListener("keydown", (e) => { if (e.key === "Enter") { e
 $("add-btn").addEventListener("click", () => openQuestionModal());
 
 $("q-publish").addEventListener("click", async () => {
-  const text = $("q-text").value.trim();
+  const text = qText.value.trim();
   if (!text && !qAttach.items.length) { $("q-error").textContent = "Write the question or add a drawing."; return; }
   if (!modalSel.roles.size) { $("q-error").textContent = "Pick at least one role."; return; }
 
@@ -678,7 +890,7 @@ $("q-publish").addEventListener("click", async () => {
     const imageIds = await saveImages(qAttach.items);
     const data = { text, imageIds, roles: [...modalSel.roles], companies: [...modalSel.companies], difficulty: modalDiff };
     if (editing) {
-      await updateDoc(doc(db, "questions", editing.id), { ...data, updatedAt: serverTimestamp() });
+      await updateDoc(qRef(editing.id), { ...data, updatedAt: serverTimestamp() });
       await deleteImages((editing.imageIds || []).filter((id) => !imageIds.includes(id)));
       toast("Question updated");
     } else {
@@ -695,9 +907,262 @@ $("q-publish").addEventListener("click", async () => {
   btn.disabled = false;
 });
 
-function closeModal(id) { $(id).classList.add("hidden"); }
-document.querySelectorAll("[data-close]").forEach((b) =>
-  b.addEventListener("click", () => closeModal(b.dataset.close)));
+/* ───────────────────────── practice mode ───────────────────────── */
+
+let practiceCur = null;
+
+function practicePool() {
+  const skip = $("practice-skip").checked;
+  return lastFiltered.filter((q) => !skip || !done.has(q.id));
+}
+
+function practiceNext() {
+  const pool = practicePool();
+  $("practice-pool").textContent = `${pool.length} question${pool.length === 1 ? "" : "s"} in the pool (from your current filters)`;
+  $("practice-sols").replaceChildren();
+  const has = pool.length > 0;
+  ["practice-reveal", "practice-done", "practice-next"].forEach((id) => ($(id).disabled = !has));
+  if (!has) {
+    practiceCur = null;
+    $("practice-body").replaceChildren(h("p", { class: "empty" },
+      "No questions left. Change the filters, or untick \"Skip practiced\"."));
+    return;
+  }
+  let q;
+  do { q = pool[Math.floor(Math.random() * pool.length)]; } while (pool.length > 1 && q.id === practiceCur?.id);
+  practiceCur = q;
+  $("practice-body").replaceChildren(h("div", { class: "card practice-q" }, h("div", { class: "card-main" },
+    h("div", { class: "tags" },
+      q.difficulty ? levelTag(q.difficulty) : null,
+      (q.roles || []).map((r) => h("span", { class: "tag" }, r)),
+      (q.companies || []).map((co) => h("span", { class: "tag company" }, "🏢 " + co))),
+    q.text ? h("div", { class: "q-text" }, renderRich(q.text)) : null,
+    renderImages(q.imageIds),
+  )));
+  $("practice-reveal").textContent = q.solutionCount ? `Show solution${q.solutionCount > 1 ? "s" : ""}` : "No solution yet";
+  $("practice-reveal").disabled = !q.solutionCount;
+  updatePracticeDone();
+}
+
+function updatePracticeDone() {
+  const d = practiceCur && done.has(practiceCur.id);
+  $("practice-done").textContent = d ? "✔ Practiced" : "✔ Mark practiced";
+  $("practice-done").classList.toggle("on-done", !!d);
+}
+
+$("practice-btn").addEventListener("click", () => { practiceCur = null; openModal("practice-modal"); practiceNext(); });
+$("practice-next").addEventListener("click", practiceNext);
+$("practice-skip").addEventListener("change", practiceNext);
+$("practice-done").addEventListener("click", () => {
+  if (!practiceCur) return;
+  toggleLocal(done, practiceCur.id);
+  updatePracticeDone();
+});
+$("practice-reveal").addEventListener("click", async () => {
+  const q = practiceCur;
+  if (!q) return;
+  $("practice-reveal").disabled = true;
+  try {
+    const snap = await getDocs(query(collection(qRef(q.id), "solutions"), orderBy("createdAt", "asc")));
+    const docs = [...snap.docs].sort((a, b) => (b.id === q.bestSolutionId) - (a.id === q.bestSolutionId));
+    if (practiceCur !== q) return;
+    $("practice-sols").replaceChildren(...(docs.length
+      ? docs.map((d) => solutionView(d.data({ serverTimestamps: "estimate" }), [], d.id === q.bestSolutionId))
+      : [h("p", { class: "muted" }, "No solution yet.")]));
+  } catch (err) { fail(err); $("practice-reveal").disabled = false; }
+});
+
+/* ───────────────────────── links to a question ───────────────────────── */
+
+const linkFor = (id) => `${location.origin}${location.pathname}#q=${id}`;
+
+function copyLink(id) {
+  navigator.clipboard.writeText(linkFor(id))
+    .then(() => toast("Link copied: only people who can sign in can open it"))
+    .catch(() => prompt("Copy this link:", linkFor(id)));
+}
+
+function handleHash() {
+  const m = location.hash.match(/^#q=([\w-]+)/);
+  if (!m || !state.all.length) return;
+  const q = state.questions.find((x) => x.id === m[1]);
+  if (!q) { toast("That question was not found (maybe it was deleted).", 5000); return; }
+  if (!matches(q)) clearFilters();
+  const idx = lastFiltered.findIndex((x) => x.id === q.id);
+  if (idx >= state.shown) { state.shown = idx + PAGE; renderFeed(); }
+  const c = cards.get(q.id);
+  if (!c) return;
+  c.el.scrollIntoView({ behavior: "smooth", block: "center" });
+  c.el.classList.add("flash");
+  setTimeout(() => c.el.classList.remove("flash"), 2500);
+}
+window.addEventListener("hashchange", handleHash);
+
+/* ───────────────────────── selection + PDF export ───────────────────────── */
+
+function setSelected(id, on) {
+  on ? state.selected.add(id) : state.selected.delete(id);
+  state.selected.save();
+  const c = cards.get(id);
+  if (c) { c.sel.checked = on; c.el.classList.toggle("selected", on); }
+  renderSelBar();
+}
+
+function selectedQuestions() {
+  // keep the current sort order; drop ids of questions that were deleted
+  return state.questions.filter((q) => state.selected.has(q.id)).sort(sorters[state.f.sort]);
+}
+
+function renderSelBar() {
+  const n = selectedQuestions().length;
+  $("sel-bar").classList.toggle("hidden", n === 0);
+  document.body.classList.toggle("has-selection", n > 0);
+  $("sel-count").textContent = `${n} selected`;
+}
+
+$("select-shown").addEventListener("click", () => {
+  lastFiltered.forEach((q) => state.selected.add(q.id));
+  state.selected.save();
+  renderFeed();
+});
+
+$("sel-clear").addEventListener("click", () => {
+  state.selected.clear();
+  state.selected.save();
+  renderFeed();
+});
+
+$("exp-pdf").addEventListener("click", async () => {
+  const qs = selectedQuestions();
+  if (!qs.length) return;
+  const withSol = $("exp-sol").checked;
+  const withTags = $("exp-tags").checked;
+  const title = $("exp-title").value.trim() || "Interview questions";
+  const btn = $("exp-pdf");
+  btn.disabled = true;
+  btn.textContent = "Preparing…";
+
+  try {
+    const sols = withSol
+      ? await Promise.all(qs.map((q) =>
+          getDocs(query(collection(qRef(q.id), "solutions"), orderBy("createdAt", "asc")))
+            .then((snap) => [...snap.docs]
+              .sort((a, b) => (b.id === q.bestSolutionId) - (a.id === q.bestSolutionId))
+              .map((d) => d.data()))))
+      : [];
+
+    const allIds = [...qs.flatMap((q) => q.imageIds || []), ...sols.flat().flatMap((s) => s.imageIds || [])];
+    await Promise.all(allIds.map(loadImage));
+
+    const imgs = (ids) => ids?.length
+      ? h("div", { class: "p-imgs" }, ids.map((id) => h("img", { src: imgData.get(id) || "" })))
+      : null;
+
+    const area = $("print-area");
+    area.replaceChildren(
+      h("h1", { dir: "auto" }, title),
+      h("div", { class: "p-sub" }, `${qs.length} question${qs.length === 1 ? "" : "s"} · ${new Date().toLocaleDateString()}`),
+      ...qs.map((q, i) => h("div", { class: "p-q" },
+        h("div", { class: "p-head" }, h("span", { class: "p-num" }, `${i + 1}.`),
+          h("div", { class: "p-text" }, q.text ? renderRich(q.text) : null)),
+        imgs(q.imageIds),
+        withTags ? h("div", { class: "p-tags" }, [
+          q.difficulty ? `Level ${q.difficulty}/5` : null,
+          (q.roles || []).join(", ") || null,
+          (q.companies || []).length ? "Asked at: " + q.companies.join(", ") : null,
+        ].filter(Boolean).join("  ·  ")) : null,
+        withSol ? (sols[i].length
+          ? sols[i].map((s, j) => h("div", { class: "p-sol" },
+              h("div", { class: "p-sol-label" }, sols[i].length > 1 ? `Solution ${j + 1}` : "Solution"),
+              s.text ? h("div", { class: "p-text" }, renderRich(s.text)) : null,
+              imgs(s.imageIds)))
+          : h("div", { class: "p-sol" }, h("div", { class: "p-sol-label" }, "No solution yet")))
+        : null,
+      )),
+    );
+
+    await Promise.all([...area.querySelectorAll("img")].map((im) => im.decode().catch(() => {})));
+    const oldTitle = document.title;
+    document.title = title; // becomes the default PDF file name
+    window.print();         // choose "Save as PDF" as the printer
+    document.title = oldTitle;
+  } catch (err) { fail(err); }
+  btn.disabled = false;
+  btn.textContent = "⬇ Export PDF";
+});
+
+/* ───────────────────────── backup / restore ───────────────────────── */
+
+function encode(v) {
+  if (v instanceof Timestamp) return { __ts: v.toMillis() };
+  if (Array.isArray(v)) return v.map(encode);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encode(x)]));
+  return v;
+}
+
+function decode(v) {
+  if (Array.isArray(v)) return v.map(decode);
+  if (v && typeof v === "object") {
+    const keys = Object.keys(v);
+    if (keys.length === 1 && keys[0] === "__ts") return Timestamp.fromMillis(v.__ts);
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decode(x)]));
+  }
+  return v;
+}
+
+$("backup-btn").addEventListener("click", async () => {
+  closeMenu();
+  toast("Preparing backup…", 60000);
+  try {
+    const docs = [];
+    const grab = async (ref) => {
+      const s = await getDocs(ref);
+      s.docs.forEach((d) => docs.push({ path: d.ref.path, data: encode(d.data()) }));
+      return s;
+    };
+    const [, qs] = await Promise.all([grab(collection(db, "meta")), grab(collection(db, "questions"))]);
+    await Promise.all([
+      ...qs.docs.map((q) => grab(collection(q.ref, "solutions"))),
+      grab(collection(db, "trash")),
+      grab(collection(db, "images")),
+    ]);
+    const blob = new Blob([JSON.stringify({ app: "iq-drive", version: 1, exportedAt: new Date().toISOString(), docs })],
+      { type: "application/json" });
+    const a = h("a", { href: URL.createObjectURL(blob), download: `iq-drive-backup-${new Date().toISOString().slice(0, 10)}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+    toast(`Backup downloaded (${qs.size} questions, ${docs.length} items)`, 4000);
+  } catch (err) { fail(err); }
+});
+
+$("restore-btn").addEventListener("click", () => { closeMenu(); $("restore-file").click(); });
+
+$("restore-file").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const json = JSON.parse(await file.text());
+    if (json.app !== "iq-drive" || !Array.isArray(json.docs)) throw new Error("This is not an IQ Drive backup file.");
+    const nq = json.docs.filter((d) => /^questions\/[^/]+$/.test(d.path)).length;
+    if (!confirm(`Restore this backup from ${json.exportedAt?.slice(0, 10) || "?"}?\n\n` +
+      `${nq} questions, ${json.docs.length} items in total.\n` +
+      `Items that also exist now are overwritten with the backup version. Nothing else is deleted.`)) return;
+
+    toast("Restoring…", 120000);
+    let b = writeBatch(db), ops = 0, size = 0;
+    for (const d of json.docs) {
+      const len = JSON.stringify(d.data).length;
+      if (ops >= 400 || size + len > 8_000_000) { await b.commit(); b = writeBatch(db); ops = 0; size = 0; }
+      b.set(doc(db, d.path), decode(d.data));
+      ops++; size += len;
+    }
+    if (ops) await b.commit();
+    toast(`Backup restored (${nq} questions)`, 4000);
+  } catch (err) { fail(err); }
+});
 
 /* ───────────────────────── drawing pad ───────────────────────── */
 
@@ -728,10 +1193,10 @@ function openDrawPad(cb) {
   pad.undo = [];
   pad.ctx.clearRect(0, 0, pad.canvas.width, pad.canvas.height);
   renderDrawTools();
-  $("draw-modal").classList.remove("hidden");
+  openModal("draw-modal");
 }
 
-function closeDrawPad() { $("draw-modal").classList.add("hidden"); pad.cb = null; }
+function closeDrawPad() { closeModal("draw-modal"); pad.cb = null; }
 
 function padPos(e) {
   const r = pad.canvas.getBoundingClientRect();
@@ -809,117 +1274,35 @@ $("draw-done").addEventListener("click", () => {
   cb?.(data);
 });
 
-/* ───────────────────────── selection + PDF export ───────────────────────── */
+/* ───────────────────────── modals, menu, lightbox, keyboard ───────────────────────── */
 
-function saveSelection() {
-  localStorage.setItem("iq-selected", JSON.stringify([...state.selected]));
-}
+const isOpen = (id) => !$(id).classList.contains("hidden");
+function openModal(id) { $(id).classList.remove("hidden"); }
+function closeModal(id) { $(id).classList.add("hidden"); }
+document.querySelectorAll("[data-close]").forEach((b) =>
+  b.addEventListener("click", () => closeModal(b.dataset.close)));
 
-function setSelected(id, on) {
-  on ? state.selected.add(id) : state.selected.delete(id);
-  saveSelection();
-  const c = cards.get(id);
-  if (c) { c.sel.checked = on; c.el.classList.toggle("selected", on); }
-  renderSelBar();
-}
-
-function selectedQuestions() {
-  // keep the current sort order; drop ids of questions that were deleted
-  return state.questions.filter((q) => state.selected.has(q.id)).sort(sorters[state.f.sort]);
-}
-
-function renderSelBar() {
-  const n = selectedQuestions().length;
-  $("sel-bar").classList.toggle("hidden", n === 0);
-  document.body.classList.toggle("has-selection", n > 0);
-  $("sel-count").textContent = `${n} selected`;
-}
-
-$("select-shown").addEventListener("click", () => {
-  lastFiltered.forEach((q) => state.selected.add(q.id));
-  saveSelection();
-  renderFeed();
-});
-
-$("sel-clear").addEventListener("click", () => {
-  state.selected.clear();
-  saveSelection();
-  renderFeed();
-});
-
-$("exp-pdf").addEventListener("click", async () => {
-  const qs = selectedQuestions();
-  if (!qs.length) return;
-  const withSol = $("exp-sol").checked;
-  const withTags = $("exp-tags").checked;
-  const title = $("exp-title").value.trim() || "Interview questions";
-  const btn = $("exp-pdf");
-  btn.disabled = true;
-  btn.textContent = "Preparing…";
-
-  try {
-    const sols = withSol
-      ? await Promise.all(qs.map((q) =>
-          getDocs(query(collection(db, "questions", q.id, "solutions"), orderBy("createdAt", "asc")))
-            .then((snap) => snap.docs.map((d) => d.data()))))
-      : [];
-
-    const allIds = [...qs.flatMap((q) => q.imageIds || []), ...sols.flat().flatMap((s) => s.imageIds || [])];
-    await Promise.all(allIds.map(loadImage));
-
-    const imgs = (ids) => ids?.length
-      ? h("div", { class: "p-imgs" }, ids.map((id) => h("img", { src: imgData.get(id) || "" })))
-      : null;
-
-    const area = $("print-area");
-    area.replaceChildren(
-      h("h1", {}, title),
-      h("div", { class: "p-sub" }, `${qs.length} question${qs.length === 1 ? "" : "s"} · ${new Date().toLocaleDateString()}`),
-      ...qs.map((q, i) => h("div", { class: "p-q" },
-        h("div", { class: "p-head" }, h("span", { class: "p-num" }, `${i + 1}.`), h("div", { class: "p-text" }, q.text || "")),
-        imgs(q.imageIds),
-        withTags ? h("div", { class: "p-tags" }, [
-          q.difficulty ? `Level ${q.difficulty}/5` : null,
-          (q.roles || []).join(", ") || null,
-          (q.companies || []).length ? "Asked at: " + q.companies.join(", ") : null,
-        ].filter(Boolean).join("  ·  ")) : null,
-        withSol ? (sols[i].length
-          ? sols[i].map((s, j) => h("div", { class: "p-sol" },
-              h("div", { class: "p-sol-label" }, sols[i].length > 1 ? `Solution ${j + 1}` : "Solution"),
-              s.text ? h("div", { class: "p-text" }, s.text) : null,
-              imgs(s.imageIds)))
-          : h("div", { class: "p-sol" }, h("div", { class: "p-sol-label" }, "No solution yet")))
-        : null,
-      )),
-    );
-
-    await Promise.all([...area.querySelectorAll("img")].map((im) => im.decode().catch(() => {})));
-    const oldTitle = document.title;
-    document.title = title; // becomes the default PDF file name
-    window.print();         // choose "Save as PDF" as the printer
-    document.title = oldTitle;
-  } catch (err) {
-    console.error(err);
-    toast("Export failed: " + err.message, 5000);
-  }
-  btn.disabled = false;
-  btn.textContent = "⬇ Export PDF";
-});
-
-/* ───────────────────────── lightbox + keyboard ───────────────────────── */
+function closeMenu() { $("menu").classList.add("hidden"); }
+$("menu-btn").addEventListener("click", (e) => { e.stopPropagation(); $("menu").classList.toggle("hidden"); });
+document.addEventListener("click", (e) => { if (!e.target.closest(".menu-wrap")) closeMenu(); });
+$("logout-btn").addEventListener("click", () => { closeMenu(); signOut(auth); });
 
 function openLightbox(src) {
   if (!src) return;
   $("lightbox-img").src = src;
-  $("lightbox").classList.remove("hidden");
+  openModal("lightbox");
 }
-$("lightbox").addEventListener("click", () => $("lightbox").classList.add("hidden"));
+$("lightbox").addEventListener("click", () => closeModal("lightbox"));
 
 document.addEventListener("keydown", (e) => {
-  const drawOpen = !$("draw-modal").classList.contains("hidden");
+  const drawOpen = isOpen("draw-modal");
   if (drawOpen && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); padUndo(); return; }
   if (e.key !== "Escape") return;
-  if (!$("lightbox").classList.contains("hidden")) $("lightbox").classList.add("hidden");
+  // close the top-most layer only
+  if (isOpen("lightbox")) closeModal("lightbox");
   else if (drawOpen) closeDrawPad();
-  else if (!$("q-modal").classList.contains("hidden")) closeModal("q-modal");
+  else if (isOpen("bin-modal")) closeModal("bin-modal");
+  else if (isOpen("practice-modal")) closeModal("practice-modal");
+  else if (isOpen("q-modal")) closeModal("q-modal");
+  else closeMenu();
 });

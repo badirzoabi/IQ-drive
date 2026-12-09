@@ -2,13 +2,18 @@
 
 A private, shared drive of chip / HW / SW interview questions.
 
-- **Add** a question: text, optional drawings (built-in drawing pad) or images (upload or paste a screenshot), role checkboxes, and the companies where the question was asked.
-- **Browse** by scrolling through the feed. **Search** text and **filter** by role and company. Within one group a question matches any selected tag; across groups it must match both (e.g. *DV* **and** *Nvidia*). There's also an *Unanswered only* filter.
-- **Solutions**: each question can have several solutions, each with text and drawings. They stay hidden until someone clicks *Show solutions*, so people can try the question first.
-- **Difficulty** 1–5 on each question, with a level filter and easiest/hardest sorting.
-- **Export to PDF:** tick questions (or *Select all shown*), give the PDF a title, choose whether to include solutions and tags, then click *Export PDF* and pick **Save as PDF** in the print window. The selection is remembered in your browser.
+- **Add** a question: text, optional drawings (built-in drawing pad) or images (upload or paste a screenshot), role checkboxes, the companies where it was asked, and a difficulty level (1–5).
+- **Formatting:** Markdown (`**bold**`, `*italic*`, lists, tables), code blocks with syntax colours (` ```verilog `, ` ```systemverilog `, ` ```c `, ` ```python `, ` ```tcl `…), and math formulas (`$t_{su}+t_h$`, `$$rac{a}{b}$$`). Use the *Preview* tab to check before publishing. **Hebrew and Arabic** text is aligned right-to-left automatically, paragraph by paragraph.
+- **Browse** by scrolling through the feed. **Search** questions *and* solutions, and **filter** by role, company and level. Within one group a question matches any selected tag; across groups it must match all. There are also *Unanswered*, *My favourites* and *Not practiced yet* filters.
+- **Solutions:** each question can have several solutions, hidden until someone clicks *Show solutions*. One of them can be marked **★ Best**, which shows it first.
+- **⭐ Favourites and ✔ Practiced** marks are personal: they're saved in each person's browser.
+- **🎯 Practice mode:** shows a random question from your current filters, with a button to reveal the solution. It can skip questions you've already practiced.
+- **🔗 Link** copies a direct link to one question (the person still has to sign in).
+- **Export to PDF:** tick questions (or *Select all shown*), give the PDF a title, choose whether to include solutions and tags, then click *Export PDF* and pick **Save as PDF** in the print window.
+- **🗑 Recycle bin** (⋯ menu): deleted questions and solutions can be restored for 30 days. Every delete also shows an *Undo* button.
+- **⬇ Backup / ⬆ Restore** (⋯ menu): download everything (questions, solutions, drawings, bin) as one file, and restore it later. Restoring overwrites items with the same ID and deletes nothing.
 - New roles and companies can be added from the *Add question* form.
-- Everyone uses **one shared username and password**. The optional *Your name* box (top right, remembered by the browser) is shown on what you add.
+- Everyone can share **one username and password**, or you can give people personal logins (see below). The optional *Your name* box (top right) is shown on what you add.
 
 It's a static site (HTML, CSS and JS, no build step) hosted on GitHub Pages. **Firebase** (free plan) handles the login and stores the data.
 
@@ -52,8 +57,9 @@ Done. Share the link, the username (`team`) and the password.
 
 | Task | How |
 | --- | --- |
+| Give someone a personal login | Firebase → Authentication → Users → **Add user** `dana@iq-drive.app`, then add `"dana@iq-drive.app"` to the list in `firestore.rules` and paste the rules into Firebase → Firestore → Rules → **Publish**. Dana signs in as `dana`, and her name is filled in automatically. To remove her, delete the user (and the line). |
 | Change the shared password | Firebase → Authentication → Users → ⋮ next to the user → **Delete**, then **Add user** again with the same email and a new password. (*Reset password* sends an email, which doesn't work for a made-up address.) Everyone has to sign in again. |
-| Back up everything | Firebase → Firestore → **Import/Export** (needs the paid plan), or copy the data from the console. |
+| Back up everything | ⋯ menu → **Download backup**. Keep the file somewhere safe, e.g. once a month. |
 | Run locally | `python -m http.server 8000` in this folder, then open http://localhost:8000 (`localhost` is authorized by default). Opening `index.html` directly as a file won't work. |
 
 ## Notes and limits
@@ -67,6 +73,7 @@ Done. Share the link, the username (`team`) and the password.
 | --- | --- |
 | `index.html` | Page structure: login, feed, add-question form, drawing pad |
 | `styles.css` | Styling |
-| `app.js` | All the logic: login, live feed, search and filters, solutions, drawing, images |
+| `app.js` | All the logic: login, live feed, search and filters, solutions, drawing, images, practice, bin, backup |
+| `richtext.js` | Markdown, code highlighting, math and right-to-left text |
 | `firebase-config.js` | Your Firebase project keys and the login domain |
 | `firestore.rules` | Database security rules (paste them into the Firebase console) |
