@@ -57,7 +57,7 @@ Done. Share the link, the username (`team`) and the password.
 
 | Task | How |
 | --- | --- |
-| Give someone a personal login | Firebase → Authentication → Users → **Add user** `dana@iq-drive.app`, then add `"dana@iq-drive.app"` to the list in `firestore.rules` and paste the rules into Firebase → Firestore → Rules → **Publish**. Dana signs in as `dana`, and her name is filled in automatically. To remove her, delete the user (and the line). |
+| Give someone a personal login | Firebase → Authentication → Users → **Add user** `dana@iq-drive.app`, then add `"dana@iq-drive.app"` to the list in `firestore.rules` and paste the rules into Firebase → Firestore → Rules → **Publish**. Dana signs in as `dana`, and the name is filled in automatically. To remove the login, delete the user (and the line in the rules). |
 | Change the shared password | Firebase → Authentication → Users → ⋮ next to the user → **Delete**, then **Add user** again with the same email and a new password. (*Reset password* sends an email, which doesn't work for a made-up address.) Everyone has to sign in again. |
 | Back up everything | ⋯ menu → **Download backup**. Keep the file somewhere safe, e.g. once a month. |
 | Run locally | `python -m http.server 8000` in this folder, then open http://localhost:8000 (`localhost` is authorized by default). Opening `index.html` directly as a file won't work. |
